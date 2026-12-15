@@ -1,0 +1,2 @@
+partner_id,min_group_size,partner_list_size,total_matched,groups_total,groups_released,groups_suppressed,customers_in_released_groups
+HOTEL_PARTNER_01,25,3000,1200,36,17,19,971
