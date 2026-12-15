@@ -1,114 +1,113 @@
-# CleanRoom Lab - Privacy-Safe Data Collaboration Prototype on Snowflake
+# CleanRoom Lab
 
-A travel agency (provider) and a hotel group (consumer) measure how many customers they share and
-what those customers are worth, **without either side seeing the other's personal data and without
-copying data**. Built with Snowflake Secure Data Sharing, role-based access control, masking
-policies, row access policies and SQL stored procedures.
+A small data clean room I built on Snowflake to see how two companies can compare customers without either one seeing the other's personal data.
+
+The scenario: a travel agency (the provider) and a hotel group (the consumer) want to know how many customers they have in common and what those customers are worth. Normally someone would send a customer file to the other side. Here nobody sends a file. The data stays in each company's own Snowflake account, and only aggregated results are shared.
+
+## How it works
 
 ```mermaid
 flowchart LR
   subgraph P[Provider account - travel agency]
-    RC[RAW.CUSTOMERS<br/>PII masked] --> OV[REFRESH_OVERLAP<br/>min group size]
-    RB[RAW.BOOKINGS<br/>row access by region] --> OV
-    RB --> DD[REFRESH_DESTINATION_DEMAND]
-    OV --> OS[CLEANROOM.OVERLAP_SUMMARY<br/>row access by consumer]
-    DD --> DT[CLEANROOM.DESTINATION_DEMAND]
-    OS --> SV[SHARED secure views]
+    RC[Customers<br/>personal data masked] --> OV[Overlap procedure<br/>minimum group size]
+    RB[Bookings<br/>rows limited by region] --> OV
+    RB --> DD[Demand procedure]
+    OV --> OS[Overlap results<br/>each partner sees only its own]
+    DD --> DT[Demand results]
+    OS --> SV[Secure views]
     DT --> SV
   end
   subgraph C[Consumer account - hotel group]
-    G[RAW.GUESTS] --> H[CLEANROOM_INPUT.CUSTOMER_HASHES<br/>salted SHA-256 + segment]
-    R[TRAVEL_CLEANROOM<br/>read-only]
+    G[Guests] --> H[Salted email hashes<br/>+ segment]
+    R[Results database<br/>read-only]
   end
-  H -- PARTNER_HASH_SHARE --> OV
-  SV -- TRAVEL_CLEANROOM_SHARE --> R
+  H -- share --> OV
+  SV -- share --> R
 ```
 
-## What is in the box
+1. The hotel group turns each guest email into a salted SHA-256 hash inside its own account, and shares only those hashes and a broad segment (leisure, business or family).
+2. The travel agency matches the hashes against its own customers and counts the overlap by region, loyalty tier and segment.
+3. Any group with fewer than 25 people is dropped before anything is shared, and every refresh writes to an audit log how many groups were held back.
+4. The hotel group reads the results through a share. Nothing is copied or exported.
 
-| Path | Purpose |
-|---|---|
-| `sql/provider/01-06` | Roles and warehouse, tables, masking + row access policies, procedures and secure views, share, overlap run + daily task |
-| `sql/consumer/01-05` | Partner roles and tables, hashing and share back, mounting the provider share, analysis queries |
-| `sql/checks/` | Post-deployment checks (each returns `FAILURES`; deploy fails on any non-zero) |
-| `src/cleanroom_lab/deploy.py` | Runs everything against two accounts in the right order, loads data, verifies |
-| `src/cleanroom_lab/local_cleanroom.py` | Same clean room logic on DuckDB, so it can be tested without Snowflake |
-| `src/cleanroom_lab/generate_data.py` | Reproducible fictional travel booking dataset |
-| `docs/value_proposition.md` | One-page value proposition |
-| `docs/requirements.md` | User stories, acceptance criteria, priorities |
-| `outputs/` | Results of the local run on the sample data |
+On the travel agency's side, internal analysts only see masked names, phones and emails, and only the booking regions they're allowed to see. A privacy officer role can see the real values. Each partner account can only see its own results, even if it creates a role with the same name as one of the provider's roles.
 
-## Governance built in
+## Results on the sample data
 
-| Control | Object | Effect |
-|---|---|---|
-| RBAC | `CR_PROVIDER_ADMIN`, `CR_PROVIDER_ANALYST`, `CR_PII_ADMIN`, `CR_PARTNER_*` | Least privilege per persona |
-| Masking | `PII_STRING_MASK`, `EMAIL_MASK`, `MATCH_KEY_MASK` | Analysts see `***MASKED***` / email domain only |
-| Row access | `BOOKINGS_REGION_RAP` | Analysts see only entitled regions (mapping table) |
-| Row access | `CONSUMER_RESULTS_RAP` | Each consumer account sees only its own partner rows |
-| Aggregation threshold | `MIN_GROUP_SIZE` (default 25) | Smaller groups are never written; suppressions are logged |
-| Secure views | `SHARED.*_V` | Only objects in the share; definitions hidden from consumers |
-| Audit | `CLEANROOM.AUDIT_LOG` | Every refresh: rows written, groups suppressed, role |
+The sample has 5,000 travel customers and 3,000 hotel guests, with 1,200 people in both. Some of those emails differ only in capital letters or extra spaces, and all 1,200 were still matched. With a minimum group size of 25, 17 of the 36 groups were released (971 people) and 19 smaller groups were held back. The data is completely made up.
 
-## Quick start - local (no Snowflake needed)
+## What's in the repo
+
+```
+sql/provider/       roles, tables, masking and row access policies, procedures, secure views, the share, the daily task
+sql/consumer/       the partner's setup, hashing, sharing back, reading the results, example queries
+sql/checks/         checks that run after deployment and fail if anything is wrong
+src/cleanroom_lab/  the deploy script, a local version that runs on DuckDB, and the sample data generator
+docs/               a one-page value proposition and the requirements (user stories, acceptance criteria, priorities)
+outputs/            the results of a local run
+```
+
+## Trying it locally (no Snowflake account needed)
 
 ```bash
-make install            # pip install -e ".[dev]"
-make test               # 44 tests
-make local              # sample data -> outputs/overlap_summary.csv, destination_demand.csv, run_summary.csv
+make install   # pip install -e ".[dev]"
+make test
+make local     # generates the sample data and writes the results to outputs/
 ```
 
-Local result on the sample data (min group size 25): 1,200 of 1,200 true overlaps matched, including
-emails with different case and spaces; 17 of 36 groups released (971 customers); 19 suppressed.
+The local version runs the same matching and threshold logic on DuckDB, which is how the tests check it without a Snowflake account.
 
-## Deploy to Snowflake
+## Deploying to Snowflake
 
-You need two Snowflake accounts **in the same cloud region** (two free trial accounts work) and a
-user with ACCOUNTADMIN in each for the first run.
+You need two Snowflake accounts in the same cloud region (two free trials work) and ACCOUNTADMIN in both for the first run.
 
 ```bash
-cp .env.example .env        # fill in both accounts, PARTNER_ID and a long random MATCH_SALT
-make deploy                 # provider-setup -> consumer-setup -> provider-overlap -> verify
+cp .env.example .env   # fill in both accounts, a partner ID and a long random salt
+make deploy            # provider setup, consumer setup, overlap run, then the checks
 ```
 
-Or step by step: `cleanroom-deploy provider-setup`, `consumer-setup`, `provider-overlap`, `verify`.
-The order matters because each side mounts the other's share.
+You can also run one step at a time with `cleanroom-deploy provider-setup`, `consumer-setup`, `provider-overlap` and `verify`. The order matters because each side reads the other's share.
 
-**Prefer Snowsight worksheets?** `make render` writes fully filled-in SQL to `build/sql/`. Run the
-files in this order: provider 01, 02, load `data/provider_*.csv` (add `EMAIL_SHA256` as described
-in `matching.py`), provider 03, 04, 05; consumer 01, 02, load `data/partner_guests.csv`,
-consumer 03, 04; provider 06; then consumer 05 to explore. Replace `<YOUR_USER_NAME>` and the
-account locators (`SELECT CURRENT_ACCOUNT();`) before running.
+If you'd rather paste SQL into Snowsight worksheets, run `make render`. It writes the filled-in SQL to `build/sql/`. Run them in this order:
 
-All scripts are safe to re-run.
+1. Provider 01 and 02.
+2. Load `data/provider_*.csv`, adding the email hash as described in `matching.py`.
+3. Provider 03, 04 and 05.
+4. Consumer 01 and 02.
+5. Load `data/partner_guests.csv`.
+6. Consumer 03 and 04.
+7. Provider 06.
+8. Consumer 05, to explore the results.
 
-## Settings (`.env`)
+Every script can be run again without breaking anything.
 
-| Setting | Example | Notes |
-|---|---|---|
-| `PROVIDER_ACCOUNT_ID`, `CONSUMER_ACCOUNT_ID` | `myorg-provider_acct` | Used to connect |
-| `PROVIDER_ACCOUNT`, `CONSUMER_ACCOUNT` | `MYORG.PROVIDER_ACCT` | Used in shares |
-| `*_PASSWORD` / `*_PRIVATE_KEY_PATH` / `*_AUTHENTICATOR` | | Key-pair auth recommended |
-| `PARTNER_ID` | `HOTEL_PARTNER_01` | Upper case, letters/digits/underscore |
-| `MIN_GROUP_SIZE` | `25` | Must be 2 or more |
-| `MATCH_SALT` | 16-128 chars | Same value on both sides; never committed |
+## Settings
 
-Every setting is validated against a strict pattern before it is placed in SQL, so settings cannot
-inject SQL.
+The `.env` file needs:
 
-## Clean up
+- the connection details for both accounts (a password, a key-pair file or SSO)
+- each account's sharing name, written as ORG.ACCOUNT
+- a partner ID, like HOTEL_PARTNER_01
+- the minimum group size (25 by default, never less than 2)
+- a matching salt of 16 to 128 characters that both companies agree on privately
+
+The deploy script checks every value against a strict pattern before putting it into SQL, so a setting can't be used to inject SQL. Never commit your real `.env`; `.gitignore` already excludes it.
+
+## Cleaning up
 
 ```sql
--- provider
+-- provider account
 DROP SHARE IF EXISTS TRAVEL_CLEANROOM_SHARE; DROP DATABASE IF EXISTS PARTNER_HASHES_DB;
 DROP DATABASE IF EXISTS TRAVEL_PROVIDER_DB;  DROP WAREHOUSE IF EXISTS CR_PROVIDER_WH;
--- consumer
+-- consumer account
 DROP DATABASE IF EXISTS TRAVEL_CLEANROOM; DROP SHARE IF EXISTS PARTNER_HASH_SHARE;
 DROP DATABASE IF EXISTS PARTNER_DB;       DROP WAREHOUSE IF EXISTS CR_PARTNER_WH;
 ```
 
 ## Limitations
 
-See `docs/requirements.md` section 5: the provider sees the partner's salted hashes (pseudonymous,
-not anonymous), and there is no protection yet against differencing attacks across aggregates.
-The data is entirely fictional.
+This is a prototype, so a few things are deliberately simple:
+
+- The travel agency does the matching, which means it can see the hotel group's hashed emails. Salted hashes count as pseudonymous data under GDPR, not anonymous. Managed clean room products hide both sides' inputs.
+- Someone could still subtract two published totals to work out a group that was held back. Fixing that would need extra suppression or added noise, which is listed as future work in `docs/requirements.md`.
+- It handles one partner per deployment.
